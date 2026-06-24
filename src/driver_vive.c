@@ -3031,73 +3031,93 @@ void survive_data_cb_locked(uint64_t time_received_us, SurviveUSBInterface *si) 
 			}
 		} else if (id == VIVE_REPORT_USB_LIGHTCAP_REPORT_V2) { // LHv2
 			if (obj->ctx->lh_version == 0) {
-				return;
+				break;
 			}
 			survive_notify_gen2(obj, "Report id 39");
-
-			// Implies that the user forced gen1
 			if (obj->ctx->lh_version != 1) {
-				// Shouldn't see this if the user said to use gen1 -- dump the output.
-				static bool force_gen_warning = false;
-				if (!force_gen_warning) {
-					SV_WARN("LH Gen is %d, dumping data", obj->ctx->lh_version);
-					force_gen_warning = true;
-				}
-
-				dump_binary = true;
-			} else {
-				vive_switch_mode(obj->driver, LightcapMode_raw1);
+				break;
 			}
 
-			if (dump_binary) {
 #pragma pack(push, 1)
-				struct lh2_entry {
-					uint8_t code; // sensor with some bit flag. Continuation flag?
-					uint32_t time;
-					uint32_t data;
-					uint32_t mask;
-				};
+			struct lh2_entry {
+				uint8_t code;
+				uint32_t time;
+				uint32_t data;
+				uint32_t mask;
+			};
 #pragma pack(pop)
-				uint32_t samples[4] = {0}, masks[4] = {0}, times[4] = {0};
+			const size_t lh2_entry_capacity = 4;
+			uint32_t samples[4] = {0}, masks[4] = {0}, times[4] = {0};
+			struct lh2_entry entries[4] = {0};
+			size_t entry_count = 0;
 
-				struct lh2_entry *entries = (struct lh2_entry *)readdata;
-				static uint32_t last_time = 0;
+			for (size_t i = 0; i < lh2_entry_capacity; i++) {
+				if ((size_t)(enddata - readdata) < (i + 1) * sizeof(entries[0]))
+					break;
 
-				for (int i = 0; i < 4; i++) {
-					struct lh2_entry *entry = &entries[i];
-					if (entry->code == 0xff)
-						break;
-					fprintf(stderr, "sensor: %2u flag: %u time: %8u %3.5f (%7u) ", entry->code & 0x7fu,
-							(entry->code & 0x80u) > 0, entry->time, entry->time / 48000000., entry->time - last_time);
+				memcpy(&entries[i], readdata + i * sizeof(entries[0]), sizeof(entries[0]));
+				struct lh2_entry *entry = &entries[i];
+				if (entry->code == 0xff)
+					break;
+				samples[entry_count] = entry->data;
+				masks[entry_count] = entry->mask;
+				times[entry_count] = entry->time;
+				entry_count++;
+			}
 
-					for (int k = 0; k < 32; k++) {
-						uint8_t idx = 32 - k - 1;
-						bool d = ((entry->data >> (idx)) & 1u);
-						bool m = ((entry->mask >> (idx)) & 1u);
-						if (m)
-							fprintf(stderr, "%d", d);
-						else
-							fprintf(stderr, "_");
+			if (entry_count == 0) {
+				break;
+			}
+
+			uint32_t time_since_sync[4] = {0};
+			survive_channel poly = survive_decipher_channel(samples, masks, times, time_since_sync, entry_count);
+			if (poly == 255) {
+				break;
+			}
+
+			survive_channel channel = poly / 2;
+			bool ootx = (poly & 1u) == 0;
+			survive_timecode sync_time = entries[0].time - time_since_sync[0] * 8;
+			SURVIVE_INVOKE_HOOK_SO(sync, obj, channel, sync_time, ootx, true);
+
+			bool used_entries[4] = {0};
+			for (size_t i = 0; i < entry_count; i++) {
+				if (used_entries[i])
+					continue;
+				struct lh2_entry *entry = &entries[i];
+				uint8_t sensor = entry->code & 0x7fu;
+				bool edge = (entry->code & 0x80u) != 0;
+				survive_timecode sweep_time = entry->time;
+				bool half_clock_flag = false;
+				int pair_idx = -1;
+				uint32_t best_pair_dt = (uint32_t)-1;
+
+				for (size_t j = i + 1; j < entry_count; j++) {
+					if (used_entries[j])
+						continue;
+					uint8_t other_sensor = entries[j].code & 0x7fu;
+					bool other_edge = (entries[j].code & 0x80u) != 0;
+					if (other_sensor != sensor || other_edge == edge)
+						continue;
+					uint32_t dt =
+						entry->time > entries[j].time ? entry->time - entries[j].time : entries[j].time - entry->time;
+					if (dt < best_pair_dt) {
+						best_pair_dt = dt;
+						pair_idx = (int)j;
 					}
-					samples[i] = entry->data;
-					masks[i] = entry->mask;
-					times[i] = entry->time;
-					last_time = entry->time;
-					fprintf(stderr, "\n");
 				}
 
-				uint32_t time_since_sync[4] = {0};
-				survive_channel chan = survive_decipher_channel(samples, masks, times, time_since_sync, 4);
-				fprintf(stderr, "Chan ootx: %d %d\n", chan / 2, chan & 1);
-				for (int i = 0; i < 4; i++) {
-					fprintf(stderr, "time since sync: %8u time of last sync: %8u\n", time_since_sync[i],
-							entries[i].time - time_since_sync[i] * 8);
+				if (pair_idx != -1 && best_pair_dt < 10000) {
+					uint64_t time_sum = (uint64_t)entry->time + entries[pair_idx].time;
+					sweep_time = (survive_timecode)(time_sum / 2);
+					half_clock_flag = (time_sum & 1u) != 0;
+					used_entries[pair_idx] = true;
 				}
-
-				for (int i = 59 - 7; i < 59; i++) {
-					fprintf(stderr, "%02x ", readdata[i]);
-				}
-				fprintf(stderr, "\n");
+				used_entries[i] = true;
+				uint8_t mapped_sensor = survive_map_sensor_id(obj, sensor);
+				if (mapped_sensor == (uint8_t)-1)
+					continue;
+				SURVIVE_INVOKE_HOOK_SO(sweep, obj, channel, mapped_sensor, sweep_time, half_clock_flag);
 			}
 		} else if (id == VIVE_REPORT_USB_LIGHTCAP_REPORT_RAW_MODE_1) {
 			survive_notify_gen2(obj, "Report ID 40");

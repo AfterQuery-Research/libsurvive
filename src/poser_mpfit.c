@@ -42,6 +42,12 @@ STATIC_CONFIG_ITEM(RUN_POSER_ASYNC, "poser-async", 'i', "Run the poser in it's o
 STATIC_CONFIG_ITEM(PRECISE_POSE, "precise", 'b', "Always calculate precise pose", 0)
 STATIC_CONFIG_ITEM(USE_STATIONARY_SENSOR_WINDOW, "use-stationary-sensor-window", 'i',
 				   "Use larger time window when stationary", 1)
+STATIC_CONFIG_ITEM(MPFIT_BOOTSTRAP_SEED, "mpfit-bootstrap-seed", 'b',
+				   "Use a simple default object pose if the seed poser cannot initialize MPFIT", 0)
+STATIC_CONFIG_ITEM(MPFIT_BOOTSTRAP_DISTANCE, "mpfit-bootstrap-distance", 'f',
+				   "Initial object distance along lighthouse -Z when mpfit-bootstrap-seed is enabled", 1.0)
+STATIC_CONFIG_ITEM(MPFIT_MAX_POSE_JUMP, "mpfit-max-pose-jump", 'f',
+				   "Reject optimized object poses that jump farther than this from the last success; <=0 disables", 0.0)
 STATIC_CONFIG_ITEM(MPFIT_FULL_COV, "mpfit-use-cov", 'b', "Use the mpfit covariance output", 1)
 
 typedef struct MPFITStats {
@@ -327,10 +333,18 @@ static int setup_optimizer(struct async_optimizer_user *user, survive_optimizer 
 	}
 
 	*soLocation = *survive_object_last_imu2world(so);
-	bool currentPositionValid = quatmagnitude(soLocation->Rot) != 0;
 
-	if (worldEstablished && !general_optimizer_data_record_current_pose(&d->opt, pdl, soLocation)) {
-		return -1;
+	if (worldEstablished) {
+		bool haveSeed = general_optimizer_data_record_current_pose(&d->opt, pdl, soLocation);
+		if (!haveSeed) {
+			bool bootstrapSeed = survive_configi(ctx, "mpfit-bootstrap-seed", SC_GET, 0) != 0;
+			if (!bootstrapSeed) {
+				return -1;
+			}
+
+			FLT bootstrapDistance = survive_configf(ctx, "mpfit-bootstrap-distance", SC_GET, 1.0);
+			*soLocation = (SurvivePose){.Pos = {0, 0, -bootstrapDistance}, .Rot = {1}};
+		}
 	}
 
 	FLT upVectorBias = d->lh_up_variance;
@@ -534,6 +548,21 @@ static FLT handle_optimizer_results(survive_optimizer *mpfitctx, int res, const 
 	bool solvedLHPoses = false;
 	FLT sensor_error = sqrtf(mpfitctx->stats.sensor_error / mpfitctx->stats.sensor_error_cnt);
 	FLT norm_error = sensor_error; // result->bestnorm * d->sensor_variance * d->sensor_variance;
+	FLT max_pose_jump = survive_configf(ctx, "mpfit-max-pose-jump", SC_GET, 0.0);
+	if (max_pose_jump > 0 && !canPossiblySolveLHS && d->opt.stats.successes > 0 && d->opt.lastSuccessTime > 0) {
+		FLT dx = soLocation->Pos[0] - d->opt.lastSuccess.Pos[0];
+		FLT dy = soLocation->Pos[1] - d->opt.lastSuccess.Pos[1];
+		FLT dz = soLocation->Pos[2] - d->opt.lastSuccess.Pos[2];
+		FLT jump = sqrtf(dx * dx + dy * dy + dz * dz);
+		if (isfinite(jump) && jump > max_pose_jump) {
+			SV_VERBOSE(100, "MPFIT pose jump rejection %s jump=%f max=%f sensor_err=%f meas=%zu axis0=%zu axis1=%zu",
+					   survive_colorize(so->codename), jump, max_pose_jump, norm_error, meas_size,
+					   meas_for_lhs_axis[0], meas_for_lhs_axis[1]);
+			general_optimizer_data_record_failure(&d->opt);
+			return -1;
+		}
+	}
+
 	bool error_failure = !general_optimizer_data_record_success(&d->opt, norm_error, soLocation, canPossiblySolveLHS);
 	if (!status_failure && !error_failure) {
 		quatnormalize(soLocation->Rot, soLocation->Rot);
